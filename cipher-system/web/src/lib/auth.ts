@@ -29,6 +29,36 @@ export type AuthState = {
   providerAvailable: boolean | null;
 };
 
+// When the hosted research backend is offline (for example the VM or tunnel is down),
+// "Continue as guest" opens a browser-only showcase instead of failing. It carries no
+// capabilities, so every live, private and order surface stays locked.
+// Held in memory only: the auth contract keeps all session state out of browser storage,
+// so a reload returns visitors to the sign-in screen.
+let offlineShowcase = false;
+
+export const OFFLINE_GUEST: AuthIdentity = {
+  mode: "guest",
+  role: "guest",
+  user: null,
+  capabilities: {
+    marketData: false,
+    research: false,
+    savedWorkspace: false,
+    providerConnection: false,
+    developerTools: false,
+    liveOrders: false,
+  },
+  settings: {},
+};
+
+export function isOfflineShowcase(): boolean {
+  return offlineShowcase;
+}
+
+function setOfflineShowcase(enabled: boolean): void {
+  offlineShowcase = enabled;
+}
+
 function readableAuthError(error: unknown): string {
   if (error instanceof Error && error.message) return error.message;
   return "Authentication is temporarily unavailable.";
@@ -80,8 +110,14 @@ export function useAuthSession(): AuthState {
           fetchCookieSession(),
           fetchAuthProviderAvailability(),
         ]);
-        if (active) setState({ configured: true, loading: false, session, error: null, providerAvailable });
+        if (session) setOfflineShowcase(false);
+        const resolved = session ?? (isOfflineShowcase() ? OFFLINE_GUEST : null);
+        if (active) setState({ configured: true, loading: false, session: resolved, error: null, providerAvailable });
       } catch (error) {
+        if (active && isOfflineShowcase()) {
+          setState({ configured: true, loading: false, session: OFFLINE_GUEST, error: null, providerAvailable: null });
+          return;
+        }
         if (active) setState({ configured: true, loading: false, session: null, error: readableAuthError(error), providerAvailable: null });
       }
     };
@@ -112,12 +148,24 @@ export async function establishCookieSession(accessToken: string): Promise<AuthI
   return identity;
 }
 
+function openOfflineShowcase(): AuthIdentity {
+  setOfflineShowcase(true);
+  window.dispatchEvent(new Event("cipher-auth-changed"));
+  return OFFLINE_GUEST;
+}
+
 export async function establishGuestSession(): Promise<AuthIdentity> {
-  const response = await fetch(hostedApiUrl("/auth/guest"), {
-    method: "POST",
-    cache: "no-store",
-    credentials: "include",
-  });
+  let response: Response;
+  try {
+    response = await fetch(hostedApiUrl("/auth/guest"), {
+      method: "POST",
+      cache: "no-store",
+      credentials: "include",
+    });
+  } catch {
+    return openOfflineShowcase();
+  }
+  if (response.status >= 500) return openOfflineShowcase();
   if (!response.ok) throw new Error("Guest access is temporarily unavailable.");
   const identity = await response.json() as AuthIdentity;
   if (identity.mode !== "guest") throw new Error("The guest session was not created.");
